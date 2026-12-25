@@ -350,7 +350,7 @@ async function playBattleEvents(events) {
   for (const event of events) {
     logBattle(event.text);
 
-    if (event.type === "attack") {
+    if (event.type === "attack" && !event.missed && !event.failed) {
       const targetBox =
         event.actor === "player" ? $("#enemy-sprite-box") : $("#player-sprite-box");
       targetBox.classList.add("hit");

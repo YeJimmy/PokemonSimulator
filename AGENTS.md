@@ -37,7 +37,7 @@ npm.cmd test      # run the test suite (node --test, suite must be green)
 - Test-first is mandatory; see Guardrails. `src/app.js` (DOM layer) is verified manually by launching the app.
 - PokemonData.txt is whitespace-separated with a header row; stats are level-100 max-IV/max-EV neutral values (HP = 2×base+204, others = 2×base+99).
 - Sprites come from the PokéAPI sprite CDN at runtime; sprites require internet access.
-- Generated files must never be hand-edited: `PokemonData.txt`, `src/spriteIds.generated.js` and `src/moves.generated.js` are produced by `scripts/generate-pokemon-data.js`. Change the generator, not the output.
+- Generated files must never be hand-edited: `PokemonData.txt`, `src/spriteIds.generated.js`, `src/moves.generated.js` and `src/weights.generated.js` are produced by `scripts/generate-pokemon-data.js`. Change the generator, not the output.
 - Issue and PR bodies are written ASCII-only (write the file with Node, not PowerShell). PowerShell's `Set-Content -Encoding utf8` writes a BOM and mangles multi-byte characters; never use it for Markdown or source files. Verify a file's first bytes if unsure (EF BB BF means BOM).
 - After a PR merges: `git pull origin main`, confirm `npm.cmd test` is green, flip the board items to Done, and delete the task branch if the user wants it deleted.
 - The legacy `Pokemon.js` is kept for reference. Do not extend it; the app supersedes it.

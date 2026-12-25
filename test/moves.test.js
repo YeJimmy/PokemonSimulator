@@ -96,3 +96,18 @@ test("generated moveset map covers every roster name", () => {
     );
   }
 });
+
+test("every null-power roster move has a battle engine handler", () => {
+  const { SPECIAL_MOVE_NAMES } = require("../src/battle.js");
+  const nullPowerNames = new Set(
+    parse()
+      .flatMap((pokemon) => pokemon.moves)
+      .filter((move) => move.power === null)
+      .map((move) => move.name)
+  );
+
+  assert.deepEqual(
+    [...nullPowerNames].sort(),
+    [...SPECIAL_MOVE_NAMES].sort()
+  );
+});

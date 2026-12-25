@@ -34,6 +34,19 @@ if (Object.keys(GENERATED_MOVESETS).length === 0) {
   );
 }
 
+// Per-Pokemon weights (hectograms), used by weight-ratio moves.
+let GENERATED_WEIGHTS = {};
+if (typeof WEIGHTS !== "undefined") {
+  GENERATED_WEIGHTS = WEIGHTS;
+} else if (typeof module !== "undefined" && module.exports) {
+  GENERATED_WEIGHTS = require("./weights.generated.js").WEIGHTS;
+}
+if (Object.keys(GENERATED_WEIGHTS).length === 0) {
+  console.error(
+    "Weight map missing or empty (src/weights.generated.js); weight-based moves use default weights."
+  );
+}
+
 const SPRITE_CDN =
   "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon";
 
@@ -53,6 +66,7 @@ class Pokemon {
     this.moves = (GENERATED_MOVESETS[this.name] || []).map((move) => ({
       ...move,
     }));
+    this.weight = GENERATED_WEIGHTS[this.name] ?? 0;
     this.spriteId = null; // filled in by resolveSpriteIds()
   }
 
