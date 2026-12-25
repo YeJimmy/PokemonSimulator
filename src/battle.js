@@ -3,32 +3,9 @@
 // callbacks. The UI (app.js) renders those events as sprites, HP bars
 // and a log. This separation keeps the rules easy to test and tweak.
 
-// Every Pokémon gets the same three generic moves, built from its stats.
-// (PokemonData.txt doesn't include per-Pokémon movesets, so we derive
-// ones that make stat spread meaningful: Attack vs Special Attack etc.)
-const MOVES = [
-  {
-    name: "Tackle",
-    power: 80,
-    kind: "physical", // uses Attack vs Defense
-    priority: 0,
-    description: "A reliable physical hit. Uses Attack.",
-  },
-  {
-    name: "Special Blast",
-    power: 100,
-    kind: "special", // uses SpecialAttack vs SpecialDefense
-    priority: 0,
-    description: "A heavy special hit. Uses Special Attack.",
-  },
-  {
-    name: "Quick Strike",
-    power: 55,
-    kind: "physical",
-    priority: 1, // always goes first
-    description: "Low power, but always strikes first.",
-  },
-];
+// Each Pokemon's moveset comes from its generated data (moves.generated.js),
+// attached to the Pokemon object by src/data.js. The engine only reads
+// `pokemon.moves`; there is no shared generic move list.
 
 const BATTLE_LEVEL = 100;
 
@@ -66,8 +43,10 @@ class Battle {
   }
 
   // Simplified Pokémon damage formula at level 100, with a little
-  // random variance and a 1/16 critical-hit chance.
+  // random variance and a 1/16 critical-hit chance. Status moves deal 0.
   calculateDamage(attacker, defender, move) {
+    if (move.kind === "status") return { damage: 0, isCrit: false };
+
     const a =
       move.kind === "physical"
         ? attacker.pokemon.stats.attack
@@ -76,10 +55,11 @@ class Battle {
       move.kind === "physical"
         ? defender.pokemon.stats.defense
         : defender.pokemon.stats.specialDefense;
+    const power = Number.isFinite(move.power) ? move.power : 0;
 
     const base =
       Math.floor(
-        Math.floor((2 * BATTLE_LEVEL) / 5 + 2) * move.power * (a / d) / 50
+        Math.floor((2 * BATTLE_LEVEL) / 5 + 2) * power * (a / d) / 50
       ) + 2;
 
     const isCrit = Math.random() < 1 / 16;
@@ -88,22 +68,30 @@ class Battle {
     return { damage, isCrit };
   }
 
-  // The enemy AI: pick a random move, but lean toward Special Blast
-  // when it has the Special Attack advantage, and Tackle otherwise.
+  // The enemy AI always picks the highest-power move in its own moveset.
+  // Ties keep the move listed first.
   enemyChooseMove() {
-    const e = this.activeE.pokemon.stats;
-    const p = this.activeP.pokemon.stats;
-    const specialRatio = e.specialAttack / Math.max(1, p.specialDefense);
-    const physicalRatio = e.attack / Math.max(1, p.defense);
-    if (specialRatio > physicalRatio * 1.1) return MOVES[1];
-    if (physicalRatio > specialRatio * 1.1) return MOVES[0];
-    return MOVES[Math.floor(Math.random() * MOVES.length)];
+    const moves = this.activeE.pokemon.moves || [];
+    if (moves.length === 0) {
+      throw new Error(`${this.activeE.pokemon.name} has no moves`);
+    }
+    const powerOf = (move) => (Number.isFinite(move.power) ? move.power : 0);
+    let best = moves[0];
+    for (const move of moves) {
+      if (powerOf(move) > powerOf(best)) best = move;
+    }
+    return best;
   }
 
-  // Run one full turn. `playerMove` is an entry from MOVES.
+  // Run one full turn. `playerMove` is one of the active player's moves.
   // Returns a list of events so the UI can narrate what happened.
   takeTurn(playerMove) {
     if (this.over) return [];
+    if (!(this.activeP.pokemon.moves || []).includes(playerMove)) {
+      throw new Error(
+        `${this.activeP.pokemon.name} cannot use ${playerMove?.name ?? "that move"}`
+      );
+    }
 
     const events = [];
     const enemyMove = this.enemyChooseMove();
@@ -120,6 +108,16 @@ class Battle {
       const attackerName = actor === "player" ? "Your" : "Enemy";
 
       if (attacker.fainted || defender.fainted) continue;
+
+      if (move.kind === "status") {
+        events.push({
+          type: "status",
+          actor,
+          move: move.name,
+          text: `${attackerName} ${attacker.pokemon.name} used ${move.name}!`,
+        });
+        continue;
+      }
 
       const { damage, isCrit } = this.calculateDamage(attacker, defender, move);
       defender.currentHp = Math.max(0, defender.currentHp - damage);
@@ -208,7 +206,6 @@ function buildEnemyTeam(allPokemons, size) {
 // where `module` is undefined.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    MOVES,
     BATTLE_LEVEL,
     Combatant,
     Battle,
