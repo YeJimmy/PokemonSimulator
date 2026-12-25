@@ -247,6 +247,7 @@ function startBattle() {
   logBattle("A wild enemy team appeared!");
   renderBattleSprites();
   updateHpBars();
+  renderMoveButtons();
   setMoveButtonsEnabled(true);
 }
 
@@ -296,6 +297,28 @@ function setMoveButtonsEnabled(enabled) {
   $$("#move-buttons button").forEach((btn) => (btn.disabled = !enabled));
 }
 
+const KIND_LABELS = { physical: "Physical", special: "Special", status: "Status" };
+
+function renderMoveButtons() {
+  const container = $("#move-buttons");
+  container.innerHTML = "";
+  const moves = state.battle?.activeP.pokemon.moves ?? [];
+  for (const move of moves) {
+    const btn = document.createElement("button");
+    btn.className = "btn move-btn";
+    const typeLabel = move.type.charAt(0).toUpperCase() + move.type.slice(1);
+    const kindLabel = KIND_LABELS[move.kind] ?? move.kind;
+    const powerLabel = Number.isFinite(move.power) ? `Power ${move.power}` : "Power varies";
+    const priorityLabel = `Priority ${move.priority > 0 ? "+" : ""}${move.priority}`;
+    btn.innerHTML = `
+      <span class="move-name">${move.name}</span>
+      <span class="move-meta">${typeLabel} · ${kindLabel} · ${powerLabel} · ${priorityLabel}</span>`;
+    btn.title = `${move.name} (${typeLabel}, ${kindLabel})`;
+    btn.addEventListener("click", () => handleMoveClick(move));
+    container.append(btn);
+  }
+}
+
 function logBattle(text) {
   const log = $("#battle-log");
   const line = document.createElement("p");
@@ -317,6 +340,7 @@ async function handleMoveClick(move) {
     $("#battle-result-text").textContent =
       state.battle.winner === "player" ? "Victory!" : "Defeat...";
   } else {
+    renderMoveButtons();
     setMoveButtonsEnabled(true);
   }
   state.battleBusy = false;
@@ -326,7 +350,7 @@ async function playBattleEvents(events) {
   for (const event of events) {
     logBattle(event.text);
 
-    if (event.type === "attack") {
+    if (event.type === "attack" && !event.missed && !event.failed) {
       const targetBox =
         event.actor === "player" ? $("#enemy-sprite-box") : $("#player-sprite-box");
       targetBox.classList.add("hit");
@@ -378,19 +402,6 @@ async function init() {
   $("#start-battle-btn").addEventListener("click", startBattle);
   $("#exit-battle-btn").addEventListener("click", exitBattle);
   $("#go-to-team-btn").addEventListener("click", () => switchTab("team"));
-
-  // Move buttons
-  const moveButtons = $("#move-buttons");
-  for (const move of MOVES) {
-    const btn = document.createElement("button");
-    btn.className = "btn move-btn";
-    btn.innerHTML = `
-      <span class="move-name">${move.name}</span>
-      <span class="move-meta">${move.kind === "physical" ? "Physical" : "Special"} · Power ${move.power}${move.priority > 0 ? " · Priority" : ""}</span>`;
-    btn.title = move.description;
-    btn.addEventListener("click", () => handleMoveClick(move));
-    moveButtons.append(btn);
-  }
 
   loadTeam();
 

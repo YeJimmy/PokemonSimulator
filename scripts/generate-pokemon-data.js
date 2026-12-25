@@ -4,18 +4,23 @@
 // 252 EV, neutral nature): HP = 2*base + 204, all other stats = 2*base + 99.
 //
 // It also emits src/spriteIds.generated.js mapping each name to its dex id,
-// so the app never needs network lookups at startup.
+// src/moves.generated.js mapping each name to its 4 most recent level-up
+// moves (level <= 100, including status moves and all types), and
+// src/weights.generated.js mapping each name to its PokéAPI weight in
+// hectograms (used by Heavy Slam / Heat Crash).
 //
 // Usage: node scripts/generate-pokemon-data.js
 // The script FAILS (non-zero exit) if the four original Pokémon's rows
 // would change, which protects the hand-verified balance of the original data.
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
+const { selectMoveset, toMoveRecord } = require("./move-selection.js");
 
 const ROOT = path.join(__dirname, "..");
 const DATA_PATH = path.join(ROOT, "PokemonData.txt");
 const SPRITE_PATH = path.join(ROOT, "src", "spriteIds.generated.js");
+const MOVES_PATH = path.join(ROOT, "src", "moves.generated.js");
+const WEIGHTS_PATH = path.join(ROOT, "src", "weights.generated.js");
 const FIRST_ID = 1;
 const LAST_ID = 386; // end of Generation 3
 const CONCURRENCY = 12;
@@ -32,56 +37,50 @@ const prettyName = (apiName) =>
 
 const scaleStat = (base, key) => (key === "HP" ? 2 * base + 204 : 2 * base + 99);
 
-async function fetchPokemon(id) {
+async function fetchJson(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch(`https://pokeapi.co/api/v2/pokemon/${id}`, {
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status} for /pokemon/${id}`);
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
     return res.json();
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function runInBatches(ids) {
+const fetchPokemon = (id) => fetchJson(`https://pokeapi.co/api/v2/pokemon/${id}`);
+const fetchMove = (name) => fetchJson(`https://pokeapi.co/api/v2/move/${encodeURIComponent(name)}`);
+
+async function runInBatches(items, worker, label) {
   const results = [];
-  for (let i = 0; i < ids.length; i += CONCURRENCY) {
-    const batch = ids.slice(i, i + CONCURRENCY);
-    const data = await Promise.all(batch.map(fetchPokemon));
+  for (let i = 0; i < items.length; i += CONCURRENCY) {
+    const batch = items.slice(i, i + CONCURRENCY);
+    const data = await Promise.all(batch.map(worker));
     results.push(...data);
-    process.stdout.write(`  fetched ${results.length}/${ids.length}\r`);
+    process.stdout.write(`  fetched ${results.length}/${items.length} ${label}\r`);
   }
   process.stdout.write("\n");
   return results;
 }
 
-async function main() {
-  const ids = [];
-  for (let id = FIRST_ID; id <= LAST_ID; id++) ids.push(id);
+function toEntry(p) {
+  const baseByKey = {};
+  for (const st of p.stats) baseByKey[st.stat.name] = st.base_stat;
+  const base = {
+    HP: baseByKey["hp"],
+    Attack: baseByKey["attack"],
+    Defense: baseByKey["defense"],
+    SpecialAttack: baseByKey["special-attack"],
+    SpecialDefense: baseByKey["special-defense"],
+    Speed: baseByKey["speed"],
+  };
+  const scaled = {};
+  for (const col of STAT_COLUMNS) scaled[col] = scaleStat(base[col], col);
+  return { id: p.id, name: prettyName(p.name), stats: scaled, weight: p.weight };
+}
 
-  console.log(`Fetching ${ids.length} Pokemon from pokeapi.co...`);
-  const raw = await runInBatches(ids);
-
-  const entries = raw.map((p) => {
-    const baseByKey = {};
-    for (const st of p.stats) baseByKey[st.stat.name] = st.base_stat; // hp, attack, defense, special-attack, ...
-    const base = {
-      HP: baseByKey["hp"],
-      Attack: baseByKey["attack"],
-      Defense: baseByKey["defense"],
-      SpecialAttack: baseByKey["special-attack"],
-      SpecialDefense: baseByKey["special-defense"],
-      Speed: baseByKey["speed"],
-    };
-    const scaled = {};
-    for (const col of STAT_COLUMNS) scaled[col] = scaleStat(base[col], col);
-    return { id: p.id, name: prettyName(p.name), stats: scaled };
-  }).sort((a, b) => a.id - b.id);
-
-  // Sanity check: the original four Pokémon must not change.
+function verifyOriginalFour(entries) {
   const expected = {
     Pikachu:   { HP: 274, Attack: 209, Defense: 179, SpecialAttack: 199, SpecialDefense: 199, Speed: 279 },
     Charizard: { HP: 360, Attack: 267, Defense: 255, SpecialAttack: 317, SpecialDefense: 269, Speed: 299 },
@@ -90,15 +89,59 @@ async function main() {
   };
   for (const [name, stats] of Object.entries(expected)) {
     const found = entries.find((e) => e.name === name);
-    if (!found) { console.error(`FATAL: ${name} missing from roster`); process.exit(1); }
+    if (!found) throw new Error(`${name} missing from roster`);
     for (const col of STAT_COLUMNS) {
       if (found.stats[col] !== stats[col]) {
-        console.error(`FATAL: ${name} ${col} changed: expected ${stats[col]}, got ${found.stats[col]}`);
-        process.exit(1);
+        throw new Error(`${name} ${col} changed: expected ${stats[col]}, got ${found.stats[col]}`);
       }
     }
   }
   console.log("Original four Pokémon verified unchanged.");
+}
+
+function movesFileContent(movesets) {
+  return (
+    "// Generated by scripts/generate-pokemon-data.js. Do not edit by hand.\n" +
+    "const MOVESETS = " + JSON.stringify(movesets) + ";\n\n" +
+    'if (typeof module !== "undefined" && module.exports) {\n' +
+    "  module.exports = { MOVESETS };\n" +
+    "}\n"
+  );
+}
+
+async function main() {
+  const ids = [];
+  for (let id = FIRST_ID; id <= LAST_ID; id++) ids.push(id);
+
+  console.log(`Fetching ${ids.length} Pokemon from pokeapi.co...`);
+  const raw = await runInBatches(ids, fetchPokemon, "Pokemon");
+
+  const entries = raw.map(toEntry).sort((a, b) => a.id - b.id);
+  verifyOriginalFour(entries);
+
+  const picksById = new Map(
+    raw.map((p) => [p.id, { name: prettyName(p.name), picks: selectMoveset(p.moves) }])
+  );
+  const withoutMoves = [...picksById.values()].filter((p) => p.picks.length === 0);
+  if (withoutMoves.length > 0) {
+    throw new Error(`No level-up moves for: ${withoutMoves.map((p) => p.name).join(", ")}`);
+  }
+  const moveSlugs = [
+    ...new Set([...picksById.values()].flatMap((p) => p.picks.map((pick) => pick.name))),
+  ].sort();
+
+  console.log(`Fetching ${moveSlugs.length} moves from pokeapi.co...`);
+  const moveDetails = await runInBatches(moveSlugs, fetchMove, "moves");
+  const moveBySlug = new Map(moveDetails.map((d) => [d.name, toMoveRecord(d)]));
+
+  const movesets = {};
+  for (const entry of entries) {
+    const picked = picksById.get(entry.id).picks.map((pick) => moveBySlug.get(pick.name));
+    if (picked.some((move) => !move)) {
+      throw new Error(`Missing move details for ${entry.name}`);
+    }
+    movesets[entry.name] = picked;
+  }
 
   const header = "Name " + STAT_COLUMNS.join(" ");
   const lines = entries.map(
@@ -117,6 +160,19 @@ async function main() {
     "}\n";
   fs.writeFileSync(SPRITE_PATH, generated);
   console.log(`Wrote sprite IDs for ${entries.length} Pokémon to src/spriteIds.generated.js`);
+
+  fs.writeFileSync(MOVES_PATH, movesFileContent(movesets));
+  console.log(`Wrote movesets for ${entries.length} Pokémon to src/moves.generated.js`);
+
+  const weights = Object.fromEntries(entries.map((e) => [e.name, e.weight]));
+  const weightsGenerated =
+    "// Generated by scripts/generate-pokemon-data.js. Do not edit by hand.\n" +
+    "const WEIGHTS = " + JSON.stringify(weights) + ";\n\n" +
+    'if (typeof module !== "undefined" && module.exports) {\n' +
+    "  module.exports = { WEIGHTS };\n" +
+    "}\n";
+  fs.writeFileSync(WEIGHTS_PATH, weightsGenerated);
+  console.log(`Wrote weights for ${entries.length} Pokémon to src/weights.generated.js`);
 }
 
 main().catch((err) => {

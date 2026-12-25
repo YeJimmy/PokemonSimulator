@@ -12,10 +12,15 @@ the stats in `PokemonData.txt` and sprites from the [PokéAPI](https://pokeapi.c
   official artwork and base-stat bars.
 - **Team Builder**: add/remove up to 6 Pokémon; the team is saved between runs
   (stored in `localStorage`) and shows team-wide stat averages.
-- **Battle**: turn-based battles at level 100. Damage uses the classic formula
-  with Attack/Defense (physical moves) or Special Attack/Special Defense
-  (special moves), turn order is decided by priority then Speed, and there's a
-  1/16 critical-hit chance. Win by fainting the whole enemy team.
+- **Battle**: turn-based battles at level 100. Each Pokémon uses its own moveset
+  of up to four most recent level-up moves (including status moves and all
+  types); damage uses Attack/Defense (physical moves) or Special
+  Attack/Special Defense (special moves), turn order is decided by priority then
+  Speed, and there's a 1/16 critical-hit chance. The enemy picks the move with
+  the highest effective power in the current battle state. Variable and
+  fixed-damage moves (Seismic Toss, Flail, Counter, OHKO moves, etc.) have
+  their own engine rules. Status moves are logged but have no effects yet. Win
+  by fainting the whole enemy team.
 
 ## Running it
 
@@ -66,6 +71,8 @@ src/
   battle.js       Battle engine (damage formula, turn order, enemy AI). No DOM code
   team.js         Team membership rules (max 6, species-unique). No DOM code
   app.js          UI logic: tabs, rendering, battle animation
+  moves.generated.js    Generated per-Pokémon movesets (do not edit by hand)
+  weights.generated.js  Generated per-Pokémon weights (do not edit by hand)
 test/             node:test suites (run via npm test)
 ```
 
@@ -75,8 +82,11 @@ test/             node:test suites (run via npm test)
 `node scripts/generate-pokemon-data.js`. It fetches base stats for IDs 1-386,
 computes level-100 max-IV/max-EV neutral stats (HP = 2×base+204,
 others = 2×base+99), verifies the original four Pokémon are unchanged, and
-rewrites the file plus `src/spriteIds.generated.js`. Re-run it to refresh;
-don't hand-edit the generated files.
+rewrites the file plus `src/spriteIds.generated.js`,
+`src/moves.generated.js` (each Pokémon's 4 most recent level-up moves at or
+below level 100) and `src/weights.generated.js` (each Pokémon's PokéAPI weight
+in hectograms, used by Heavy Slam and Heat Crash). Re-run it to refresh; don't
+hand-edit the generated files.
 
 ## Adding more Pokémon
 

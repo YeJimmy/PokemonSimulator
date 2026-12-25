@@ -3,34 +3,79 @@
 // callbacks. The UI (app.js) renders those events as sprites, HP bars
 // and a log. This separation keeps the rules easy to test and tweak.
 
-// Every Pokémon gets the same three generic moves, built from its stats.
-// (PokemonData.txt doesn't include per-Pokémon movesets, so we derive
-// ones that make stat spread meaningful: Attack vs Special Attack etc.)
-const MOVES = [
-  {
-    name: "Tackle",
-    power: 80,
-    kind: "physical", // uses Attack vs Defense
-    priority: 0,
-    description: "A reliable physical hit. Uses Attack.",
-  },
-  {
-    name: "Special Blast",
-    power: 100,
-    kind: "special", // uses SpecialAttack vs SpecialDefense
-    priority: 0,
-    description: "A heavy special hit. Uses Special Attack.",
-  },
-  {
-    name: "Quick Strike",
-    power: 55,
-    kind: "physical",
-    priority: 1, // always goes first
-    description: "Low power, but always strikes first.",
-  },
-];
+// Each Pokemon's moveset comes from its generated data (moves.generated.js),
+// attached to the Pokemon object by src/data.js. The engine only reads
+// `pokemon.moves`; there is no shared generic move list.
 
 const BATTLE_LEVEL = 100;
+
+// The 24 moves in the generated roster that PokeAPI gives `power: null`
+// (fixed-damage, dynamic-power, retaliation, resource and OHKO moves).
+// The battle engine dispatches these by name instead of the normal formula.
+const SPECIAL_MOVE_NAMES = new Set([
+  "Beat Up",
+  "Counter",
+  "Dragon Rage",
+  "Endeavor",
+  "Final Gambit",
+  "Fissure",
+  "Flail",
+  "Fling",
+  "Guillotine",
+  "Gyro Ball",
+  "Heat Crash",
+  "Heavy Slam",
+  "Horn Drill",
+  "Metal Burst",
+  "Mirror Coat",
+  "Natural Gift",
+  "Punishment",
+  "Reversal",
+  "Seismic Toss",
+  "Sheer Cold",
+  "Spit Up",
+  "Super Fang",
+  "Trump Card",
+  "Wring Out",
+]);
+
+const FAILED_MOVE = () => ({ damage: 0, isCrit: false, failed: true });
+
+// Gen V+ Flail / Reversal power table.
+function flailPower(currentHp, maxHp) {
+  if (48 * currentHp <= maxHp * 2) return 200;
+  if (48 * currentHp <= maxHp * 5) return 150;
+  if (48 * currentHp <= maxHp * 10) return 100;
+  if (48 * currentHp <= maxHp * 17) return 80;
+  if (48 * currentHp <= maxHp * 33) return 40;
+  return 20;
+}
+
+function gyroBallPower(attackerSpeed, defenderSpeed) {
+  const speed = Math.max(1, attackerSpeed);
+  return Math.min(150, Math.floor((25 * defenderSpeed) / speed) + 1);
+}
+
+function weightMovePower(attackerWeight, defenderWeight) {
+  const attacker = Number.isFinite(attackerWeight) ? attackerWeight : 1;
+  const defender = Math.max(1, Number.isFinite(defenderWeight) ? defenderWeight : 1);
+  const ratio = attacker / defender;
+  if (ratio >= 5) return 120;
+  if (ratio >= 4) return 100;
+  if (ratio >= 3) return 80;
+  if (ratio >= 2) return 60;
+  if (ratio > 1) return 40;
+  return 20;
+}
+
+function wringOutPower(currentHp, maxHp) {
+  return Math.max(1, Math.floor((120 * currentHp) / Math.max(1, maxHp)));
+}
+
+function beatUpPower(attacker, partySize) {
+  const baseAttack = Math.floor((attacker.pokemon.stats.attack - 99) / 2);
+  return (Math.floor(baseAttack / 10) + 5) * partySize;
+}
 
 // A combatant is a Pokemon plus battle-specific state (current HP).
 class Combatant {
@@ -38,6 +83,7 @@ class Combatant {
     this.pokemon = pokemon;
     this.maxHp = pokemon.stats.hp;
     this.currentHp = pokemon.stats.hp;
+    this.lastDamageTaken = null;
   }
 
   get fainted() {
@@ -66,8 +112,18 @@ class Battle {
   }
 
   // Simplified Pokémon damage formula at level 100, with a little
-  // random variance and a 1/16 critical-hit chance.
-  calculateDamage(attacker, defender, move) {
+  // random variance and a 1/16 critical-hit chance. Status moves deal 0.
+  calculateDamage(attacker, defender, move, context = {}) {
+    if (move.kind === "status") return { damage: 0, isCrit: false };
+    if (SPECIAL_MOVE_NAMES.has(move.name)) {
+      return this.calculateSpecialDamage(attacker, defender, move, context);
+    }
+
+    const power = Number.isFinite(move.power) ? move.power : 0;
+    return this.damageFromPower(attacker, defender, move, power);
+  }
+
+  damageFromPower(attacker, defender, move, power) {
     const a =
       move.kind === "physical"
         ? attacker.pokemon.stats.attack
@@ -79,7 +135,7 @@ class Battle {
 
     const base =
       Math.floor(
-        Math.floor((2 * BATTLE_LEVEL) / 5 + 2) * move.power * (a / d) / 50
+        Math.floor((2 * BATTLE_LEVEL) / 5 + 2) * power * (a / d) / 50
       ) + 2;
 
     const isCrit = Math.random() < 1 / 16;
@@ -88,24 +144,167 @@ class Battle {
     return { damage, isCrit };
   }
 
-  // The enemy AI: pick a random move, but lean toward Special Blast
-  // when it has the Special Attack advantage, and Tackle otherwise.
-  enemyChooseMove() {
-    const e = this.activeE.pokemon.stats;
-    const p = this.activeP.pokemon.stats;
-    const specialRatio = e.specialAttack / Math.max(1, p.specialDefense);
-    const physicalRatio = e.attack / Math.max(1, p.defense);
-    if (specialRatio > physicalRatio * 1.1) return MOVES[1];
-    if (physicalRatio > specialRatio * 1.1) return MOVES[0];
-    return MOVES[Math.floor(Math.random() * MOVES.length)];
+  // Power for the dynamic-power special moves, or null if `move` is not
+  // one of them.
+  specialMovePower(move, attacker, defender, context = {}) {
+    switch (move.name) {
+      case "Flail":
+      case "Reversal":
+        return flailPower(attacker.currentHp, attacker.maxHp);
+      case "Gyro Ball":
+        return gyroBallPower(
+          attacker.pokemon.stats.speed,
+          defender.pokemon.stats.speed
+        );
+      case "Heavy Slam":
+      case "Heat Crash":
+        return weightMovePower(attacker.pokemon.weight, defender.pokemon.weight);
+      case "Wring Out":
+        return wringOutPower(defender.currentHp, defender.maxHp);
+      case "Punishment":
+        return 60;
+      case "Trump Card":
+        return 40;
+      case "Beat Up":
+        return beatUpPower(attacker, Math.max(1, context.partySize ?? 1));
+      default:
+        return null;
+    }
   }
 
-  // Run one full turn. `playerMove` is an entry from MOVES.
+  calculateSpecialDamage(attacker, defender, move, context = {}) {
+    const lastHit = attacker.lastDamageTaken;
+
+    switch (move.name) {
+      case "Dragon Rage":
+        return { damage: 40, isCrit: false };
+      case "Seismic Toss":
+        return { damage: BATTLE_LEVEL, isCrit: false };
+      case "Super Fang":
+        return { damage: Math.max(1, Math.floor(defender.currentHp / 2)), isCrit: false };
+      case "Endeavor": {
+        const damage = defender.currentHp - attacker.currentHp;
+        return damage > 0 ? { damage, isCrit: false } : FAILED_MOVE();
+      }
+      case "Final Gambit":
+        return { damage: attacker.currentHp, isCrit: false, selfFaint: true };
+      case "Counter":
+        if (!lastHit || lastHit.kind !== "physical") return FAILED_MOVE();
+        return { damage: lastHit.amount * 2, isCrit: false };
+      case "Mirror Coat":
+        if (!lastHit || lastHit.kind !== "special") return FAILED_MOVE();
+        return { damage: lastHit.amount * 2, isCrit: false };
+      case "Metal Burst":
+        if (!lastHit) return FAILED_MOVE();
+        return { damage: Math.floor(lastHit.amount * 1.5), isCrit: false };
+      case "Fling":
+      case "Natural Gift":
+      case "Spit Up":
+        return FAILED_MOVE();
+      case "Fissure":
+      case "Guillotine":
+      case "Horn Drill":
+      case "Sheer Cold":
+        if (Math.random() < 0.3) {
+          return { damage: defender.currentHp, isCrit: false };
+        }
+        return { damage: 0, isCrit: false, missed: true };
+      default: {
+        const power = this.specialMovePower(move, attacker, defender, context);
+        if (power === null) return FAILED_MOVE();
+        return this.damageFromPower(attacker, defender, move, power);
+      }
+    }
+  }
+
+  // Rough power of a move in the current battle state, used by the enemy AI
+  // so dynamic/fixed moves compete fairly with normal power values.
+  effectivePower(move, attacker, defender, context = {}) {
+    if (move.kind === "status") return 0;
+    if (!SPECIAL_MOVE_NAMES.has(move.name)) {
+      return Number.isFinite(move.power) ? move.power : 0;
+    }
+
+    const lastHit = attacker.lastDamageTaken;
+    switch (move.name) {
+      case "Dragon Rage":
+        return 40;
+      case "Seismic Toss":
+        return BATTLE_LEVEL;
+      case "Super Fang":
+        return Math.max(1, Math.floor(defender.currentHp / 2));
+      case "Endeavor":
+        return Math.max(0, defender.currentHp - attacker.currentHp);
+      case "Final Gambit":
+        return attacker.currentHp;
+      case "Counter":
+        return lastHit && lastHit.kind === "physical" ? lastHit.amount * 2 : 0;
+      case "Mirror Coat":
+        return lastHit && lastHit.kind === "special" ? lastHit.amount * 2 : 0;
+      case "Metal Burst":
+        return lastHit ? Math.floor(lastHit.amount * 1.5) : 0;
+      case "Fling":
+      case "Natural Gift":
+      case "Spit Up":
+        return 0;
+      case "Fissure":
+      case "Guillotine":
+      case "Horn Drill":
+      case "Sheer Cold":
+        return 0.3 * defender.currentHp;
+      default: {
+        const power = this.specialMovePower(move, attacker, defender, context);
+        return power === null ? 0 : power;
+      }
+    }
+  }
+
+  // The enemy AI picks the move with the highest effective power in the
+  // current battle state. Ties keep the move listed first.
+  enemyChooseMove() {
+    const moves = this.activeE.pokemon.moves || [];
+    if (moves.length === 0) {
+      throw new Error(`${this.activeE.pokemon.name} has no moves`);
+    }
+    const context = {
+      partySize: this.enemy.filter((c) => !c.fainted).length || 1,
+    };
+    let best = moves[0];
+    let bestPower = this.effectivePower(
+      best,
+      this.activeE,
+      this.activeP,
+      context
+    );
+    for (const move of moves) {
+      const power = this.effectivePower(
+        move,
+        this.activeE,
+        this.activeP,
+        context
+      );
+      if (power > bestPower) {
+        best = move;
+        bestPower = power;
+      }
+    }
+    return best;
+  }
+
+  // Run one full turn. `playerMove` is one of the active player's moves.
   // Returns a list of events so the UI can narrate what happened.
   takeTurn(playerMove) {
     if (this.over) return [];
+    if (!(this.activeP.pokemon.moves || []).includes(playerMove)) {
+      throw new Error(
+        `${this.activeP.pokemon.name} cannot use ${playerMove?.name ?? "that move"}`
+      );
+    }
 
     const events = [];
+    for (const combatant of [...this.player, ...this.enemy]) {
+      combatant.lastDamageTaken = null;
+    }
     const enemyMove = this.enemyChooseMove();
 
     // Turn order: priority first, then Speed, then a coin flip on ties.
@@ -121,8 +320,57 @@ class Battle {
 
       if (attacker.fainted || defender.fainted) continue;
 
-      const { damage, isCrit } = this.calculateDamage(attacker, defender, move);
+      if (move.kind === "status") {
+        events.push({
+          type: "status",
+          actor,
+          move: move.name,
+          text: `${attackerName} ${attacker.pokemon.name} used ${move.name}!`,
+        });
+        continue;
+      }
+
+      const team = actor === "player" ? this.player : this.enemy;
+      const context = {
+        partySize: team.filter((c) => !c.fainted).length || 1,
+      };
+      const { damage, isCrit, failed, missed, selfFaint } =
+        this.calculateDamage(attacker, defender, move, context);
+
+      if (missed) {
+        events.push({
+          type: "attack",
+          actor,
+          move: move.name,
+          damage: 0,
+          isCrit: false,
+          missed: true,
+          targetHp: defender.currentHp,
+          targetMaxHp: defender.maxHp,
+          text: `${attackerName} ${attacker.pokemon.name} used ${move.name}! It missed!`,
+        });
+        continue;
+      }
+
+      if (failed) {
+        events.push({
+          type: "attack",
+          actor,
+          move: move.name,
+          damage: 0,
+          isCrit: false,
+          failed: true,
+          targetHp: defender.currentHp,
+          targetMaxHp: defender.maxHp,
+          text: `${attackerName} ${attacker.pokemon.name} used ${move.name}! But it failed!`,
+        });
+        continue;
+      }
+
       defender.currentHp = Math.max(0, defender.currentHp - damage);
+      if (damage > 0) {
+        defender.lastDamageTaken = { amount: damage, kind: move.kind };
+      }
 
       events.push({
         type: "attack",
@@ -144,6 +392,16 @@ class Battle {
           text: `${defender.pokemon.name} fainted!`,
         });
         this.handleFaint(actor === "player" ? "enemy" : "player", events);
+      }
+
+      if (selfFaint && !attacker.fainted) {
+        attacker.currentHp = 0;
+        events.push({
+          type: "faint",
+          actor,
+          text: `${attacker.pokemon.name} fainted!`,
+        });
+        if (!this.over) this.handleFaint(actor, events);
       }
     }
 
@@ -208,10 +466,10 @@ function buildEnemyTeam(allPokemons, size) {
 // where `module` is undefined.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    MOVES,
     BATTLE_LEVEL,
     Combatant,
     Battle,
     buildEnemyTeam,
+    SPECIAL_MOVE_NAMES,
   };
 }

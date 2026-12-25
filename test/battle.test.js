@@ -4,15 +4,33 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
-  MOVES,
   BATTLE_LEVEL,
   Combatant,
   Battle,
   buildEnemyTeam,
 } = require("../src/battle.js");
 
+// Minimal fake moves. Real movesets come from each Pokemon's own `moves`.
+const TACKLE = { name: "Tackle", type: "normal", kind: "physical", power: 80, priority: 0 };
+const SPECIAL_BLAST = {
+  name: "Special Blast",
+  type: "normal",
+  kind: "special",
+  power: 100,
+  priority: 0,
+};
+const QUICK_STRIKE = {
+  name: "Quick Strike",
+  type: "normal",
+  kind: "physical",
+  power: 55,
+  priority: 1,
+};
+const HYPER_BEAM = { name: "Hyper Beam", type: "normal", kind: "special", power: 150, priority: 0 };
+const GROWL = { name: "Growl", type: "normal", kind: "status", power: 0, priority: 0 };
+
 // Build a minimal fake Pokémon. `total` is unused by the engine.
-const mk = (n, hp, atk, def, spa, spd, spe) => ({
+const mk = (n, hp, atk, def, spa, spd, spe, moves = [TACKLE, SPECIAL_BLAST, QUICK_STRIKE]) => ({
   name: n,
   stats: {
     hp,
@@ -22,12 +40,9 @@ const mk = (n, hp, atk, def, spa, spd, spe) => ({
     specialDefense: spd,
     speed: spe,
   },
+  moves,
   total: 0,
 });
-
-const TACKLE = MOVES[0]; // physical, power 80, no priority
-const SPECIAL_BLAST = MOVES[1]; // special, power 100, no priority
-const QUICK_STRIKE = MOVES[2]; // physical, power 55, priority 1
 
 // Run `fn` with Math.random() returning `values` in sequence; the last
 // value is repeated if more calls happen.
@@ -155,9 +170,9 @@ test("a turn applies damage to both sides and reports events", () => {
     [mk("Hitter", 300, 200, 100, 100, 100, 50)],
     [mk("Wall", 900, 10, 100, 10, 100, 10)]
   );
-  // Enemy AI rolls first (stat tie: random pick; 0 picks Tackle).
-  // Then player moves first (50 > 10).
-  const events = withMockedRandom([0, 0.99, 1, 0.99, 1], () =>
+  // Enemy AI picks Special Blast (highest power). Player moves first (50 > 10).
+  // Math.random() calls: player crit, player variance, enemy crit, enemy variance.
+  const events = withMockedRandom([0.99, 1, 0.99, 1], () =>
     battle.takeTurn(TACKLE)
   );
 
@@ -177,7 +192,7 @@ test("fainting the last enemy Pokémon ends the battle: player wins", () => {
     [mk("Hitter", 300, 200, 100, 100, 100, 50)],
     [mk("Weak", 100, 1, 100, 1, 100, 10)]
   );
-  const events = withMockedRandom([0, 0.99, 1, 0.99, 1], () =>
+  const events = withMockedRandom([0.99, 1, 0.99, 1], () =>
     battle.takeTurn(TACKLE)
   );
 
@@ -192,7 +207,7 @@ test("enemy switches to the next Pokémon after a faint", () => {
     [mk("Hitter", 300, 200, 100, 100, 100, 50)],
     [mk("Weak", 100, 1, 100, 1, 100, 10), mk("Reserve", 900, 1, 100, 1, 100, 20)]
   );
-  const events = withMockedRandom([0, 0.99, 1, 0.99, 1], () =>
+  const events = withMockedRandom([0.99, 1, 0.99, 1], () =>
     battle.takeTurn(TACKLE)
   );
 
@@ -235,4 +250,81 @@ test("buildEnemyTeam returns a random team of the requested size", () => {
 
   assert.equal(team.length, 3);
   assert.deepEqual(team.map((p) => p.name), ["A", "B", "A"]);
+});
+
+test("enemy chooses the highest-power move from its own moveset", () => {
+  const battle = new Battle(
+    [mk("Player", 300, 1, 1, 1, 1, 100)],
+    [mk("Enemy", 300, 1, 1, 1, 1, 10, [TACKLE, HYPER_BEAM, QUICK_STRIKE, GROWL])]
+  );
+
+  assert.equal(battle.enemyChooseMove(), HYPER_BEAM);
+});
+
+test("enemy ties on highest power pick the first move in its moveset", () => {
+  const first = { name: "First 100", type: "normal", kind: "special", power: 100, priority: 0 };
+  const second = { name: "Second 100", type: "normal", kind: "special", power: 100, priority: 0 };
+  const battle = new Battle(
+    [mk("Player", 300, 1, 1, 1, 1, 100)],
+    [mk("Enemy", 300, 1, 1, 1, 1, 10, [first, second, GROWL])]
+  );
+
+  assert.equal(battle.enemyChooseMove(), first);
+});
+
+test("status moves calculate as zero damage and never crit", () => {
+  const battle = new Battle(
+    [mk("Buffer", 300, 200, 100, 200, 100, 50)],
+    [mk("Foe", 400, 1, 100, 1, 100, 10)]
+  );
+
+  const result = battle.calculateDamage(battle.activeP, battle.activeE, GROWL);
+
+  assert.deepEqual(result, { damage: 0, isCrit: false });
+});
+
+test("status moves are logged, deal no damage, and consume the turn", () => {
+  const battle = new Battle(
+    [mk("Buffer", 300, 100, 100, 100, 100, 50, [GROWL])],
+    [mk("Foe", 900, 10, 100, 10, 100, 10, [TACKLE])]
+  );
+  // Player attacks first (50 > 10) with status -> no roll. Enemy TACKLE rolls crit/variance.
+  const events = withMockedRandom([0.99, 1], () => battle.takeTurn(GROWL));
+
+  const status = events.find((e) => e.type === "status" && e.actor === "player");
+  assert.ok(status, "expected a status event for the player's move");
+  assert.match(status.text, /Buffer used Growl/);
+  assert.equal(battle.activeE.currentHp, 900); // no damage dealt
+  assert.ok(battle.activeP.currentHp < 300, "enemy still acted this turn");
+  assert.ok(events.some((e) => e.type === "attack" && e.actor === "enemy"));
+  assert.ok(!events.some((e) => e.type === "attack" && e.actor === "player"));
+});
+
+test("both sides attack only with moves from their own movesets", () => {
+  const ember = { name: "Ember", type: "fire", kind: "special", power: 40, priority: 0 };
+  const vineWhip = { name: "Vine Whip", type: "grass", kind: "physical", power: 45, priority: 0 };
+  const battle = new Battle(
+    [mk("Attacker", 300, 100, 100, 100, 100, 100, [ember])],
+    [mk("Defender", 500, 100, 100, 100, 100, 10, [vineWhip, GROWL])]
+  );
+  // Player faster: attacker rolls crit/variance, then defender rolls crit/variance.
+  const events = withMockedRandom([0.99, 1, 0.99, 1], () =>
+    battle.takeTurn(ember)
+  );
+
+  const attacks = events.filter((e) => e.type === "attack");
+  assert.equal(attacks.length, 2);
+  assert.equal(attacks[0].actor, "player");
+  assert.equal(attacks[0].move, "Ember");
+  assert.equal(attacks[1].actor, "enemy");
+  assert.equal(attacks[1].move, "Vine Whip");
+});
+
+test("player cannot use a move outside the active Pokemon's moveset", () => {
+  const battle = new Battle(
+    [mk("Player", 300, 100, 100, 100, 100, 100)],
+    [mk("Enemy", 300, 1, 1, 1, 1, 10, [TACKLE])]
+  );
+
+  assert.throws(() => battle.takeTurn(GROWL), /Player cannot use Growl/);
 });
